@@ -1,10 +1,13 @@
 """GPS for a while, then no GPS: KF-CV, KF-IMU, EKF, ESKF with and without ground-vehicle aiding.
 
 Cases (5 seeds each):
-  ugv_long   6 min drive, GPS until 270 s, then 90 s without GPS
-  ugv_short  2 min drive, GPS only for the first 10 s (then 110 s without GPS)
-  uav_long   6 min flight, GPS until 270 s, then 90 s without GPS
-Aiding for the UGV: none, NHC, NHC + wheel speed, NHC + wheel speed + steering yaw rate.
+  ugv_long          6 min drive, GPS until 270 s, then 90 s without GPS
+  ugv_short         2 min drive, GPS only for the first 10 s (then 110 s without GPS)
+  ugv_static_short  as ugv_short, but the car stands still for the first 30 s
+  uav_long          6 min flight, GPS until 270 s, then 90 s without GPS
+Aiding for the UGV: none, NHC, NHC + wheel speed, NHC + wheel speed + steering yaw rate,
+NHC + static calibration (ZUPT + ZARU while standing), NHC + magnetometer, all together.
+Aiding for the UAV: none, magnetometer.
 
     python scripts/compare_aiding_outage.py --out results/aiding_outage
 """
@@ -20,8 +23,10 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from nkf.compare.filters import FILTERS  # noqa: E402
 from nkf.compare.runner import errors, run_filter  # noqa: E402
 from nkf.data.disturbances import Event, apply_events  # noqa: E402
+from nkf.data.magnetometer import simulate_heading  # noqa: E402
 from nkf.data.odometry import simulate_odometry  # noqa: E402
 from nkf.data.recording import to_recording  # noqa: E402
 from nkf.data.scenarios import generate, scenario_grid  # noqa: E402
@@ -29,18 +34,31 @@ from nkf.data.scenarios import generate, scenario_grid  # noqa: E402
 CASES = {
     "ugv_long": ("ugv", 360.0, 270.0),
     "ugv_short": ("ugv", 120.0, 10.0),
+    "ugv_static_short": ("ugv", 120.0, 10.0),
     "uav_long": ("uav", 360.0, 270.0),
 }
-AIDING = {"none": {}, "nhc": {"nhc_std": 1.0}, "nhc+speed": {"nhc_std": 1.0, "odometry": "speed"},
-          "nhc+speed+steer": {"nhc_std": 1.0, "odometry": "both"}}  # fmt: skip
+NHC = {"nhc_std": 1.0}
+AIDING = {
+    "none": {},
+    "nhc": NHC,
+    "nhc+speed": {**NHC, "odometry": "speed"},
+    "nhc+speed+steer": {**NHC, "odometry": "both"},
+    "nhc+static": {**NHC, "static": True},
+    "nhc+mag": {**NHC, "magnetometer": True},
+    "all": {**NHC, "odometry": "both", "static": True, "magnetometer": True},
+}
+UAV_AIDING = ("none", "nhc+mag")  # for the UAV only the magnetometer part is used
 
 
 def jobs_for(seeds):
     out = []
     for case, (plat, _, _) in CASES.items():
         for seed in range(seeds):
-            for f in ("KF-CV", "KF-IMU", "EKF", "ESKF"):
-                aids = ["none"] if (plat == "uav" or f == "KF-CV") else list(AIDING)
+            for f in FILTERS:
+                if plat == "uav":
+                    aids = ["none"] if f == "KF-CV" else list(UAV_AIDING)
+                else:
+                    aids = ["none", "all"] if f == "KF-CV" else list(AIDING)
                 for a in aids:
                     out.append((case, seed, f, a))
     return out
@@ -49,12 +67,18 @@ def jobs_for(seeds):
 def job(args):
     case, seed, fname, aid = args
     plat, dur, t_out = CASES[case]
-    sc = scenario_grid(plat)["baseline"].replace(outage_s=(), duration_s=dur)
+    kw = {"outage_s": (), "duration_s": dur}
+    if case == "ugv_static_short":
+        kw["stops"] = ((0.0, 30.0), (70.0, 78.0))
+    sc = scenario_grid(plat)["baseline"].replace(**kw)
     seq = generate(sc, seed=seed)
     seq = apply_events(seq, [Event("outage", "pos", t_out, dur + 1.0)], seed=seed)
     od = simulate_odometry(seq, seed=seed) if plat == "ugv" else None
-    rec = to_recording(seq, odometry=od)
-    log = run_filter(rec, fname, **AIDING[aid])
+    rec = to_recording(seq, odometry=od, magnetometer=simulate_heading(seq, seed=seed))
+    aiding = dict(AIDING[aid])
+    if plat == "uav":
+        aiding.pop("nhc_std", None)  # no NHC for a drone
+    log = run_filter(rec, fname, **aiding)
     E = errors(rec, log)
     m = E["t"] >= t_out
     return {"case": case, "seed": seed, "filter": fname, "aiding": aid,
@@ -76,7 +100,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     jobs = jobs_for(a.seeds)
     # longest jobs first, so the pool ends evenly
-    jobs.sort(key=lambda j: (CASES[j[0]][1], j[2] == "EKF", j[3] != "none"), reverse=True)
+    jobs.sort(key=lambda j: (CASES[j[0]][1], j[2] in ("IESKF", "UKF", "EKF"), j[3]), reverse=True)
     rows = []
     with Pool(a.workers) as pool:
         for i, r in enumerate(pool.imap_unordered(job, jobs, chunksize=1)):

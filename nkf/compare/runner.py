@@ -21,14 +21,29 @@ YAW_RATE_STD_FLOOR = 0.005  # rad/s, model error of the bicycle model
 SIGMA_CV = {"ugv": 1.0, "uav": 1.0}  # KF-CV tuning value, set by tune_sigma_cv on a separate seed
 
 
-def make_init(rec) -> Init:
+def make_init(rec, init_att_err=None, init_seed=0) -> Init:
+    """Initial state from the truth at t0; biases start at 0 (unknown to the filter).
+
+    init_att_err [rad]: start with an attitude error of this size about a random axis (same axis
+    for every filter for a given init_seed), and tell the filter std_att = init_att_err.
+    """
     meta = rec["meta"]
     grade = meta.get("scenario", {}).get("imu_grade", "medium")
     _, _, bg_std, ba_std, _, _ = IMU_GRADES[grade]
     bias_scale = meta.get("scenario", {}).get("bias_scale", 1.0)
     z = np.zeros(3)
-    return Init(rec["truth_p"][0].copy(), rec["truth_v"][0].copy(), rec["truth_q"][0].copy(),
-                z, z.copy(), INIT_STD["p"], INIT_STD["v"], INIT_STD["att"],
+    q0 = rec["truth_q"][0].copy()
+    std_att = INIT_STD["att"]
+    if init_att_err:
+        axis = np.random.default_rng(np.random.SeedSequence([init_seed, 777])).normal(size=3)
+        axis /= np.linalg.norm(axis)
+        R0 = kin.quat_to_rot_b(q0) @ kin.exp_b(axis * init_att_err)
+        from nkf.filters import conventions as c
+
+        q0 = c.quat_from_rotvec(c.so3_log(R0))
+        std_att = float(init_att_err)
+    return Init(rec["truth_p"][0].copy(), rec["truth_v"][0].copy(), q0,
+                z, z.copy(), INIT_STD["p"], INIT_STD["v"], std_att,
                 bg_std * bias_scale, ba_std * bias_scale)  # fmt: skip
 
 
@@ -39,15 +54,23 @@ def make_noise(rec, sigma_cv=None) -> NoiseSpec:
                      tn["accel_bias_rw"], sc)  # fmt: skip
 
 
-def run_filter(rec, name, log_every=10, sigma_cv=None, nhc_std=None, odometry=False):
+STATIC_SPEED = 0.05  # m/s; wheel speed below this = standing still (ZUPT and ZARU)
+ZUPT_STD = 0.02  # m/s
+
+
+def run_filter(rec, name, log_every=10, sigma_cv=None, nhc_std=None, odometry=False,
+               magnetometer=False, static=False, init_att_err=None, init_seed=0):  # fmt: skip
     """Run filter `name` on recording `rec`; return the run log (docs/common_interface.md, 5).
 
     nhc_std: apply NHC (body lateral and vertical velocity = 0) at every IMU step with this std
     [m/s]; odometry: False, "speed" (wheel speed only) or "both" / True (wheel speed and the
     yaw rate from the steering angle), from the odom_* signals of the recording.
-    KF-CV cannot use either (no orientation in its state).
+    magnetometer: heading updates from the mag_* signals.
+    static: while the wheel speed says the car stands still, apply ZUPT (v = 0) and ZARU
+    (gyro = b_g, i.e. gyro bias calibration). UGV only (needs odom_*).
+    Filters that cannot use a measurement ignore it (KF-CV: only ZUPT; KF-IMU: no gyro, no heading).
     """
-    init = make_init(rec)
+    init = make_init(rec, init_att_err, init_seed)
     f = FILTERS[name](init, make_noise(rec, sigma_cv), attitude=rec["truth_q"])
     t, gyro, accel = rec["imu_t"], rec["imu_gyro"], rec["imu_accel"]
     pos_t, pos_z, pos_R = rec["pos_t"], rec["pos_z"], rec["pos_R"]
@@ -78,6 +101,17 @@ def run_filter(rec, name, log_every=10, sigma_cv=None, nhc_std=None, odometry=Fa
         L_wb, s_v, s_d = om["wheelbase_m"], om["speed_std"], om["steer_std_rad"]
         jo = int(np.searchsorted(o_t, t[0], side="right"))
     nhc_R = None if nhc_std is None else nhc_std**2 * np.eye(2)
+    use_mag = magnetometer and "mag_t" in rec
+    if use_mag:
+        m_t, m_h = rec["mag_t"], rec["mag_heading"]
+        m_var = rec["mag_meta"]["std_rad"] ** 2
+        jm = int(np.searchsorted(m_t, t[0], side="right"))
+    use_static = static and "odom_t" in rec
+    if use_static:
+        st_t, st_speed = rec["odom_t"], rec["odom_speed"]
+        js = int(np.searchsorted(st_t, t[0], side="right"))
+        tn = rec["meta"]["true_noise"]
+        zaru_var = tn["gyro_density"] ** 2 * float(rec["meta"].get("imu_rate_hz") or 100.0)
 
     log(0)
     for k in range(len(t) - 1):
@@ -92,6 +126,16 @@ def run_filter(rec, name, log_every=10, sigma_cv=None, nhc_std=None, odometry=Fa
                     var = yaw_rate_std(o_v[jo], o_d[jo], s_v, s_d, L_wb) ** 2
                     f.update_yaw_rate(yr, var + YAW_RATE_STD_FLOOR**2, gyro[k][2])
                 jo += 1
+        if use_static:
+            while js < len(st_t) and st_t[js] <= t[k + 1] + 1e-9:
+                if abs(st_speed[js]) < STATIC_SPEED:
+                    f.update_zupt(ZUPT_STD**2)
+                    f.update_zaru(gyro[k], zaru_var)
+                js += 1
+        if use_mag:
+            while jm < len(m_t) and m_t[jm] <= t[k + 1] + 1e-9:
+                f.update_heading(m_h[jm], m_var)
+                jm += 1
         while j < len(order) and pos_t[order[j]] <= t[k + 1] + 1e-9:
             m = order[j]
             if valid[m]:

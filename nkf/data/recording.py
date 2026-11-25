@@ -23,8 +23,13 @@ def _json_default(o):
     return str(o)
 
 
-def to_recording(seq, source: str = "scenario_gen", extra_meta: dict | None = None,
-                 odometry: dict | None = None) -> dict:  # fmt: skip
+def to_recording(
+    seq,
+    source: str = "scenario_gen",
+    extra_meta: dict | None = None,
+    odometry: dict | None = None,
+    magnetometer: dict | None = None,
+) -> dict:
     """The recording as an in-memory dict, same keys as the file (meta/events already parsed).
 
     odometry: output of nkf.data.odometry.simulate_odometry (UGV only), stored as odom_* keys.
@@ -33,6 +38,8 @@ def to_recording(seq, source: str = "scenario_gen", extra_meta: dict | None = No
     rec = {**arrays, "meta": json.loads(meta_json), "events": json.loads(events_json)}
     if odometry:
         rec.update(odometry)
+    if magnetometer:
+        rec.update(magnetometer)
     return rec
 
 

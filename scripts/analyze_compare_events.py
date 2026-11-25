@@ -15,12 +15,21 @@ import pandas as pd
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
-FILT = ["KF-CV", "KF-IMU", "EKF", "ESKF"]
-COLORS = {"KF-CV": "#8c8c8c", "KF-IMU": "#2a9d8f", "EKF": "#e76f51", "ESKF": "#264653"}
+FILT = ["KF-CV", "KF-IMU", "EKF", "ESKF", "IESKF", "UKF", "InEKF"]
+COLORS = {
+    "KF-CV": "#8c8c8c",
+    "KF-IMU": "#2a9d8f",
+    "EKF": "#e76f51",
+    "ESKF": "#264653",
+    "IESKF": "#e9c46a",
+    "UKF": "#9b5de5",
+    "InEKF": "#f15bb5",
+}
 SET_ORDER = ["clean", "gyro_noise_burst", "accel_noise_burst", "gyro_spikes", "accel_spikes",
              "gyro_bias_step_x", "gyro_bias_step_y", "gyro_bias_step_z", "accel_bias_step_x",
              "accel_bias_step_y", "accel_bias_step_z", "pos_noise_burst", "pos_spikes",
-             "pos_bias_step", "pos_outage_10s", "imu_and_pos_burst"]  # fmt: skip
+             "pos_bias_step", "pos_outage_10s", "pos_outage_30s", "gnss_denied",
+             "imu_and_pos_burst"]  # fmt: skip
 
 
 def main(d):
