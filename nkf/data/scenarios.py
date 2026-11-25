@@ -185,9 +185,13 @@ def _corrupt_imu(sc, t, gyro_true, accel_true, rng):
     else:
         bg, ba = np.tile(bg0, (n, 1)), np.tile(ba0, (n, 1))
 
-    def sensor(true, bias, nd, sf_std, mis_std, vib, quant, sat):
+    info = {"gyro_bias": bg, "accel_bias": ba}
+
+    def sensor(true, bias, nd, sf_std, mis_std, vib, quant, sat, name):
         sf = rng["sf"].normal(0.0, sf_std, 3) if sf_std > 0 else np.zeros(3)
         mis = rng["mis"].normal(0.0, mis_std, 3) if mis_std > 0 else np.zeros(3)
+        info[f"{name}_scale_factor"] = sf
+        info[f"{name}_misalignment_rad"] = mis
         m = Rotation.from_rotvec(mis).as_matrix() @ np.diag(1.0 + sf)
         meas = true @ m.T + bias + rng["white"].normal(0.0, k * nd * np.sqrt(fs), true.shape)
         if vib > 0:
@@ -209,6 +213,7 @@ def _corrupt_imu(sc, t, gyro_true, accel_true, rng):
         sc.vibration_gyro,
         sc.quantization_gyro,
         sc.saturation_gyro,
+        "gyro",
     )
     accel = sensor(
         accel_true,
@@ -219,6 +224,7 @@ def _corrupt_imu(sc, t, gyro_true, accel_true, rng):
         sc.vibration_accel,
         sc.quantization_accel,
         sc.saturation_accel,
+        "accel",
     )
     noise = {  # what an ideal filter would use for Q (same names as scripts/run_eskf_kitti.py)
         "gyro_density": k * nd_g,
@@ -226,7 +232,7 @@ def _corrupt_imu(sc, t, gyro_true, accel_true, rng):
         "gyro_bias_rw": k * rw_g if sc.bias_random_walk else 0.0,
         "accel_bias_rw": k * rw_a if sc.bias_random_walk else 0.0,
     }
-    return gyro, accel, bg0, ba0, noise
+    return gyro, accel, bg0, ba0, noise, info
 
 
 # ------------------------------------------------------------------------------- timing
@@ -271,7 +277,7 @@ def generate(sc: Scenario, seed: int = 0) -> SyntheticSequence:
     gyro_true = body_rates(R_wb, 1.0 / hz)
     accel_true = R_wb.inv().apply(a_w - g_true)
 
-    gyro, accel, bg0, ba0, noise = _corrupt_imu(sc, t, gyro_true, accel_true, rng)
+    gyro, accel, bg0, ba0, noise, info = _corrupt_imu(sc, t, gyro_true, accel_true, rng)
     q_wb = np.roll(R_wb.as_quat(), 1, axis=1)
     valid = np.ones(len(t), dtype=bool)
     t_imu, gyro, accel, (t_ref, p_ref, v_ref, q_ref, ok), keep = _apply_timing(
@@ -306,6 +312,16 @@ def generate(sc: Scenario, seed: int = 0) -> SyntheticSequence:
         "accel_bias_true": ba0,
         "noise_params": noise,
         "dropped_samples": int((~keep).sum()),
+        # time series of the true errors, aligned with the IMU samples that were kept
+        "gyro_bias_series": info["gyro_bias"][keep],
+        "accel_bias_series": info["accel_bias"][keep],
+        "gyro_clean": gyro_true[keep],
+        "accel_clean": accel_true[keep],
+        "gyro_scale_factor": info["gyro_scale_factor"],
+        "accel_scale_factor": info["accel_scale_factor"],
+        "gyro_misalignment_rad": info["gyro_misalignment_rad"],
+        "accel_misalignment_rad": info["accel_misalignment_rad"],
+        "events": [],
     }
     return SyntheticSequence(
         id=f"{sc.platform}_{sc.name}_s{seed:02d}",
