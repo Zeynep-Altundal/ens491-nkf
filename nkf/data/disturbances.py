@@ -155,6 +155,9 @@ def standard_event_sets(platform: str, duration_s: float) -> dict:
         "pos_spikes": [Event("spike", "pos", 10.0, duration_s, 20.0, count=5)],
         "pos_bias_step": [Event("bias_step", "pos", a, turn, 3.0, axes=(0, 1))],
         "pos_outage_10s": [Event("outage", "pos", a, a + 10.0)],
+        "pos_outage_30s": [Event("outage", "pos", a, a + 30.0)],
+        # GNSS-denied: no position at all after 10 s (the setting of the project title)
+        "gnss_denied": [Event("outage", "pos", 10.0, duration_s + 1.0)],
         # --- both at once
         "imu_and_pos_burst": [
             Event("noise_burst", "accel", a, b, 1.0),

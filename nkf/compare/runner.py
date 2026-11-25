@@ -10,11 +10,14 @@ from __future__ import annotations
 import numpy as np
 
 from nkf.compare import kinematics as kin
-from nkf.compare.filters import FILTERS, Init, NoiseSpec
+from nkf.compare.filters import E_X, FILTERS, LAT_VERT, Init, NoiseSpec
+from nkf.data.odometry import yaw_rate_from_odometry, yaw_rate_std
 from nkf.data.scenarios import IMU_GRADES
 
 # Initial uncertainty used for every filter (same blocks for all)
 INIT_STD = {"p": 0.5, "v": 0.2, "att": np.deg2rad(1.0)}
+ODOM_MIN_SPEED = 1.0  # m/s, no yaw-rate update below this speed
+YAW_RATE_STD_FLOOR = 0.005  # rad/s, model error of the bicycle model
 SIGMA_CV = {"ugv": 1.0, "uav": 1.0}  # KF-CV tuning value, set by tune_sigma_cv on a separate seed
 
 
@@ -36,8 +39,14 @@ def make_noise(rec, sigma_cv=None) -> NoiseSpec:
                      tn["accel_bias_rw"], sc)  # fmt: skip
 
 
-def run_filter(rec, name, log_every=10, sigma_cv=None):
-    """Run filter `name` on recording `rec`; return the run log (docs/common_interface.md, 5)."""
+def run_filter(rec, name, log_every=10, sigma_cv=None, nhc_std=None, odometry=False):
+    """Run filter `name` on recording `rec`; return the run log (docs/common_interface.md, 5).
+
+    nhc_std: apply NHC (body lateral and vertical velocity = 0) at every IMU step with this std
+    [m/s]; odometry: False, "speed" (wheel speed only) or "both" / True (wheel speed and the
+    yaw rate from the steering angle), from the odom_* signals of the recording.
+    KF-CV cannot use either (no orientation in its state).
+    """
     init = make_init(rec)
     f = FILTERS[name](init, make_noise(rec, sigma_cv), attitude=rec["truth_q"])
     t, gyro, accel = rec["imu_t"], rec["imu_gyro"], rec["imu_accel"]
@@ -61,9 +70,28 @@ def run_filter(rec, name, log_every=10, sigma_cv=None):
         for key, val in zip(L, (k, p, v, q, bg, ba, Ppp, Pvv, Ptt, Pbg, Pba), strict=True):
             L[key].append(np.array(val, dtype=float, copy=True))
 
+    use_odom = bool(odometry) and "odom_t" in rec
+    use_yaw = odometry in (True, "both")
+    if use_odom:
+        o_t, o_v, o_d = rec["odom_t"], rec["odom_speed"], rec["odom_steer"]
+        om = rec["odom_meta"] if isinstance(rec["odom_meta"], dict) else {}
+        L_wb, s_v, s_d = om["wheelbase_m"], om["speed_std"], om["steer_std_rad"]
+        jo = int(np.searchsorted(o_t, t[0], side="right"))
+    nhc_R = None if nhc_std is None else nhc_std**2 * np.eye(2)
+
     log(0)
     for k in range(len(t) - 1):
         f.predict(gyro[k], accel[k], t[k + 1] - t[k])
+        if nhc_R is not None:
+            f.update_body_velocity(LAT_VERT, np.zeros(2), nhc_R)
+        if use_odom:
+            while jo < len(o_t) and o_t[jo] <= t[k + 1] + 1e-9:
+                f.update_body_velocity(E_X, np.array([o_v[jo]]), np.array([[s_v**2]]))
+                if use_yaw and o_v[jo] > ODOM_MIN_SPEED:  # bicycle model invalid at low speed
+                    yr = yaw_rate_from_odometry(o_v[jo], o_d[jo], L_wb)
+                    var = yaw_rate_std(o_v[jo], o_d[jo], s_v, s_d, L_wb) ** 2
+                    f.update_yaw_rate(yr, var + YAW_RATE_STD_FLOOR**2, gyro[k][2])
+                jo += 1
         while j < len(order) and pos_t[order[j]] <= t[k + 1] + 1e-9:
             m = order[j]
             if valid[m]:

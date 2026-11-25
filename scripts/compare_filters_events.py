@@ -54,12 +54,14 @@ def main():
     ap.add_argument("--out", default="results/compare_events")
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--logs", action="store_true")
+    ap.add_argument("--sets", nargs="*", default=None, help="only these disturbance sets")
+    ap.add_argument("--csv", default="runs.csv")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     jobs = []
     for platform in ("ugv", "uav"):
-        names = standard_event_sets(platform, 60.0).keys()
+        names = a.sets or list(standard_event_sets(platform, 60.0).keys())
         for set_name in names:
             for seed in range(a.seeds):
                 jobs.append((platform, seed, set_name, str(out), a.logs))
@@ -74,7 +76,7 @@ def main():
         for k in r:
             if k not in keys:
                 keys.append(k)
-    with open(out / "runs.csv", "w", newline="") as fh:
+    with open(out / a.csv, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=keys)
         w.writeheader()
         w.writerows(rows)

@@ -65,6 +65,10 @@ def _info(innov, S):
     return UpdateInfo(innov, S, float(innov @ np.linalg.solve(S, innov)))
 
 
+E_X = np.array([[1.0, 0.0, 0.0]])
+LAT_VERT = np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+
+
 class KFCV:
     """Linear KF with a constant-velocity model; ignores the IMU."""
 
@@ -90,6 +94,12 @@ class KFCV:
         dx, self.P, S = _joseph(self.P, H, R_meas, innov)
         self.x = self.x + dx
         return _info(innov, S)
+
+    def update_body_velocity(self, rows, z, R_meas):
+        return None  # no orientation in the state: body-frame aiding is not possible
+
+    def update_yaw_rate(self, z, var, gyro_z):
+        return None
 
     def state(self):
         return self.x[0:3], self.x[3:6], np.full(4, np.nan), NAN3, NAN3
@@ -137,6 +147,19 @@ class KFIMU:
         self.x = self.x + dx
         return _info(innov, S)
 
+    def update_body_velocity(self, rows, z, R_meas):
+        """rows of R^T v (body velocity), linear in v because R is given."""
+        R = self.R_given[min(self.k, len(self.R_given) - 1)]
+        H = np.zeros((len(rows), 9))
+        H[:, 3:6] = rows @ R.T
+        innov = z - rows @ (R.T @ self.x[3:6])
+        dx, self.P, S = _joseph(self.P, H, R_meas, innov)
+        self.x = self.x + dx
+        return _info(innov, S)
+
+    def update_yaw_rate(self, z, var, gyro_z):
+        return None  # KF-IMU does not use the gyroscope
+
     def state(self):
         return self.x[0:3], self.x[3:6], np.full(4, np.nan), NAN3, self.x[6:9]
 
@@ -182,12 +205,35 @@ class ESKF:
         H[:, 0:3] = np.eye(3)
         innov = z - self.p
         dx, self.P, S = _joseph(self.P, H, R_meas, innov)
+        self._inject(dx)
+        return _info(innov, S)
+
+    def _inject(self, dx):
         self.p = self.p + dx[0:3]
         self.v = self.v + dx[3:6]
         self.R = self.R @ kin.exp_b(dx[6:9])
         self.b_g = self.b_g + dx[9:12]
         self.b_a = self.b_a + dx[12:15]
         self.P = c.reset_cov(self.P, dx[6:9])
+
+    def update_body_velocity(self, rows, z, R_meas):
+        """rows of the body velocity R^T v (NHC: lateral, vertical = 0; odometer: forward)."""
+        vb = self.R.T @ self.v
+        H = np.zeros((len(rows), 15))
+        H[:, 3:6] = rows @ self.R.T
+        H[:, 6:9] = rows @ kin.skew_b(vb)
+        innov = z - rows @ vb
+        dx, self.P, S = _joseph(self.P, H, R_meas, innov)
+        self._inject(dx)
+        return _info(innov, S)
+
+    def update_yaw_rate(self, z, var, gyro_z):
+        """Yaw rate from the steering model: omega_z = gyro_z - b_gz (+ noise)."""
+        H = np.zeros((1, 15))
+        H[0, 11] = -1.0
+        innov = np.array([z - (gyro_z - self.b_g[2])])
+        dx, self.P, S = _joseph(self.P, H, np.array([[var]]), innov)
+        self._inject(dx)
         return _info(innov, S)
 
     def state(self):
@@ -260,6 +306,29 @@ class EKF:
         self.x = self.x + dx
         self.x[6:10] /= np.linalg.norm(self.x[6:10])
         return _info(innov, S)
+
+    def _update(self, H, R_meas, innov):
+        dx, self.P, S = _joseph(self.P, H, R_meas, innov)
+        self.x = self.x + dx
+        self.x[6:10] /= np.linalg.norm(self.x[6:10])
+        return _info(innov, S)
+
+    def update_body_velocity(self, rows, z, R_meas):
+        h = self.h
+
+        def hb(X):
+            R = kin.quat_to_rot_b(X[..., 6:10])
+            return (rows @ (np.swapaxes(R, -1, -2) @ X[..., 3:6, None]))[..., 0]
+
+        X = np.vstack([self.x + h * np.eye(16), self.x - h * np.eye(16), self.x])
+        Z = hb(X)
+        H = (Z[:16] - Z[16:32]).T / (2 * h)
+        return self._update(H, R_meas, z - Z[32])
+
+    def update_yaw_rate(self, z, var, gyro_z):
+        H = np.zeros((1, 16))
+        H[0, 12] = -1.0
+        return self._update(H, np.array([[var]]), np.array([z - (gyro_z - self.x[12])]))
 
     def state(self):
         x = self.x
