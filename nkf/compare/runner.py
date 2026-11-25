@@ -1,0 +1,147 @@
+"""Run one filter on one recording, write the common run log, and evaluate it.
+
+A recording is the dict of nkf/data/recording.py (from `load_recording` or `to_recording`).
+The filter sees only imu_* and pos_* and the initial state; truth_* is used for the initial state
+and for evaluation only (and, for KF-IMU, for the given orientation).
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from nkf.compare import kinematics as kin
+from nkf.compare.filters import FILTERS, Init, NoiseSpec
+from nkf.data.scenarios import IMU_GRADES
+
+# Initial uncertainty used for every filter (same blocks for all)
+INIT_STD = {"p": 0.5, "v": 0.2, "att": np.deg2rad(1.0)}
+SIGMA_CV = {"ugv": 1.0, "uav": 1.0}  # KF-CV tuning value, set by tune_sigma_cv on a separate seed
+
+
+def make_init(rec) -> Init:
+    meta = rec["meta"]
+    grade = meta.get("scenario", {}).get("imu_grade", "medium")
+    _, _, bg_std, ba_std, _, _ = IMU_GRADES[grade]
+    bias_scale = meta.get("scenario", {}).get("bias_scale", 1.0)
+    z = np.zeros(3)
+    return Init(rec["truth_p"][0].copy(), rec["truth_v"][0].copy(), rec["truth_q"][0].copy(),
+                z, z.copy(), INIT_STD["p"], INIT_STD["v"], INIT_STD["att"],
+                bg_std * bias_scale, ba_std * bias_scale)  # fmt: skip
+
+
+def make_noise(rec, sigma_cv=None) -> NoiseSpec:
+    tn = rec["meta"]["true_noise"]
+    sc = sigma_cv if sigma_cv is not None else SIGMA_CV.get(rec["meta"]["platform"], 1.0)
+    return NoiseSpec(tn["gyro_density"], tn["accel_density"], tn["gyro_bias_rw"],
+                     tn["accel_bias_rw"], sc)  # fmt: skip
+
+
+def run_filter(rec, name, log_every=10, sigma_cv=None):
+    """Run filter `name` on recording `rec`; return the run log (docs/common_interface.md, 5)."""
+    init = make_init(rec)
+    f = FILTERS[name](init, make_noise(rec, sigma_cv), attitude=rec["truth_q"])
+    t, gyro, accel = rec["imu_t"], rec["imu_gyro"], rec["imu_accel"]
+    pos_t, pos_z, pos_R = rec["pos_t"], rec["pos_z"], rec["pos_R"]
+    valid = rec["pos_valid"]
+    order = np.argsort(pos_t)
+    j = 0
+    while j < len(order) and pos_t[order[j]] <= t[0] + 1e-9:
+        j += 1
+    idx = list(range(0, len(t), log_every))
+    if idx[-1] != len(t) - 1:
+        idx.append(len(t) - 1)
+    keep = set(idx)
+    L = {k: [] for k in ("k", "p_hat", "v_hat", "q_hat", "bg_hat", "ba_hat",
+                         "P_pp", "P_vv", "P_thth", "P_bg", "P_ba")}  # fmt: skip
+    U = {"upd_t": [], "innov": [], "S": [], "nis": []}
+
+    def log(k):
+        p, v, q, bg, ba = f.state()
+        Ppp, Pvv, Ptt, Pbg, Pba = f.cov_blocks()
+        for key, val in zip(L, (k, p, v, q, bg, ba, Ppp, Pvv, Ptt, Pbg, Pba), strict=True):
+            L[key].append(np.array(val, dtype=float, copy=True))
+
+    log(0)
+    for k in range(len(t) - 1):
+        f.predict(gyro[k], accel[k], t[k + 1] - t[k])
+        while j < len(order) and pos_t[order[j]] <= t[k + 1] + 1e-9:
+            m = order[j]
+            if valid[m]:
+                info = f.update_position(pos_z[m], pos_R[m])
+                U["upd_t"].append(pos_t[m])
+                U["innov"].append(info.innov)
+                U["S"].append(info.S)
+                U["nis"].append(info.nis)
+            j += 1
+        if k + 1 in keep:
+            log(k + 1)
+    out = {key: np.asarray(val) for key, val in {**L, **U}.items()}
+    out["k"] = out["k"].astype(int)
+    out["t"] = t[out["k"]]
+    out["filter"] = name
+    return out
+
+
+# ------------------------------------------------------------------------------- evaluation
+
+
+def errors(rec, log):
+    """Errors true minus estimate (attitude: Log(R_hat^T R_true)) and NEES per block."""
+    k = log["k"]
+    e_p = rec["truth_p"][k] - log["p_hat"]
+    e_v = rec["truth_v"][k] - log["v_hat"]
+    out = {"t": log["t"], "e_p": e_p, "e_v": e_v,
+           "err_p": np.linalg.norm(e_p, axis=1)}  # fmt: skip
+    out["nees_p"] = np.einsum("ni,ni->n", e_p, np.linalg.solve(log["P_pp"], e_p[..., None])[..., 0])
+    out["nees_v"] = np.einsum("ni,ni->n", e_v, np.linalg.solve(log["P_vv"], e_v[..., None])[..., 0])
+    if np.all(np.isfinite(log["q_hat"])):
+        R_true = kin.quat_to_rot_b(rec["truth_q"][k])
+        R_hat = kin.quat_to_rot_b(log["q_hat"])
+        e_th = kin.log_b(np.swapaxes(R_hat, -1, -2) @ R_true)
+        out["e_th"] = e_th
+        out["err_att_deg"] = np.rad2deg(np.linalg.norm(e_th, axis=1))
+        sol = np.linalg.solve(log["P_thth"], e_th[..., None])[..., 0]
+        out["nees_att"] = np.einsum("ni,ni->n", e_th, sol)
+    if np.all(np.isfinite(log["ba_hat"])):
+        out["e_ba"] = rec["truth_ba"][k] - log["ba_hat"]
+    if np.all(np.isfinite(log["bg_hat"])):
+        out["e_bg"] = rec["truth_bg"][k] - log["bg_hat"]
+    return out
+
+
+def event_window(rec):
+    """Union of the event windows of the recording, or None."""
+    ev = rec["events"]
+    if not ev:
+        return None
+    return min(e["t_start"] for e in ev), max(e["t_end"] for e in ev)
+
+
+def summarize(rec, log, t_skip=10.0):
+    """Scalar metrics of one run. The first `t_skip` s (start-up) are left out."""
+    E = errors(rec, log)
+    t = E["t"]
+    m = t >= t_skip
+    s = {"filter": log["filter"],
+         "rmse_p": float(np.sqrt(np.mean(E["err_p"][m] ** 2))),
+         "max_p": float(E["err_p"][m].max()),
+         "final_p": float(E["err_p"][-1]),
+         "nees_p": float(np.mean(E["nees_p"][m])),
+         "nees_v": float(np.mean(E["nees_v"][m])),
+         "nis": float(np.mean(log["nis"])) if len(log["nis"]) else np.nan}  # fmt: skip
+    if "nees_att" in E:
+        s["rmse_att_deg"] = float(np.sqrt(np.mean(E["err_att_deg"][m] ** 2)))
+        s["nees_att"] = float(np.mean(E["nees_att"][m]))
+    w = event_window(rec)
+    if w is not None and w[1] - w[0] < 0.5 * (t[-1] - t[0]):
+        a, b = w
+        pre = (t >= a - 10.0) & (t < a)
+        level = float(np.median(E["err_p"][pre])) if pre.any() else np.nan
+        during = (t >= a) & (t <= b + 10.0)
+        s["pre_err"] = level
+        s["peak_err"] = float(E["err_p"][during].max())
+        s["peak_t"] = float(t[during][np.argmax(E["err_p"][during])])
+        after = t > b
+        ok = after & (E["err_p"] <= max(1.5 * level, level + 0.2))
+        s["recovery_s"] = float(t[ok][0] - b) if ok.any() else np.nan
+    return s

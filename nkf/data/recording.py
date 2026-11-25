@@ -23,9 +23,21 @@ def _json_default(o):
     return str(o)
 
 
+def to_recording(seq, source: str = "scenario_gen", extra_meta: dict | None = None) -> dict:
+    """The recording as an in-memory dict, same keys as the file (meta/events already parsed)."""
+    arrays, meta_json, events_json = _arrays(seq, source, extra_meta)
+    return {**arrays, "meta": json.loads(meta_json), "events": json.loads(events_json)}
+
+
 def save_recording(seq, path, source: str = "scenario_gen", extra_meta: dict | None = None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    arrays, meta_json, events_json = _arrays(seq, source, extra_meta)
+    np.savez_compressed(path, meta=meta_json, events=events_json, **arrays)
+    return path
+
+
+def _arrays(seq, source, extra_meta):
     tr = seq.truth
     obs = seq.observations
     pos_t = np.array([o.t_s for o in obs], dtype=float)
@@ -49,10 +61,7 @@ def save_recording(seq, path, source: str = "scenario_gen", extra_meta: dict | N
         **(extra_meta or {}),
     }
     ref = seq.reference
-    np.savez_compressed(
-        path,
-        meta=json.dumps(meta, default=_json_default),
-        events=json.dumps(tr.get("events", []), default=_json_default),
+    arrays = dict(
         imu_t=seq.imu.t_s,
         imu_gyro=seq.imu.gyro_rad_s,
         imu_accel=seq.imu.accel_m_s2,
@@ -69,7 +78,9 @@ def save_recording(seq, path, source: str = "scenario_gen", extra_meta: dict | N
         pos_R=pos_R,
         pos_valid=np.ones(len(pos_t), dtype=bool),
     )
-    return path
+    meta_json = json.dumps(meta, default=_json_default)
+    events_json = json.dumps(tr.get("events", []), default=_json_default)
+    return arrays, meta_json, events_json
 
 
 def load_recording(path) -> dict:
